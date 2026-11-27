@@ -367,7 +367,7 @@ sse_flow_http2(_) ->
 			%% We set the max frame size to the same as the initial
 			%% window size in order to reduce the number of data messages.
 			http2_opts => #{
-				content_handlers => [gun_sse_h, gun_data_h],
+				content_handlers => [{gun_sse_h, #{max_event_size => 65536}}, gun_data_h],
 				initial_connection_window_size => 65535,
 				initial_stream_window_size => 65535,
 				max_frame_size_received => 65535

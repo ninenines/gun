@@ -34,6 +34,7 @@ end_per_suite(_) ->
 		max_streams_h2_no_wait,
 		reconnect_h1,
 		max_informational_h2,
+		max_event_size_h2,
 		cancel_h2_releases_stream
 	],
 	_ = [cowboy:stop_listener(Listener) || Listener <- ExtraListeners],
@@ -43,6 +44,7 @@ do_proto_opts() ->
 	Routes = [
 		{"/", hello_h, []},
 		{"/inform-flood", inform_flood_h, []},
+		{"/large-nofin", sse_large_nofin_h, []},
 		{"/delay", delayed_hello_h, 3000},
 		{"/empty", empty_h, []},
 		{"/push", push_h, []},
@@ -292,6 +294,35 @@ max_informational_h2(_) ->
 		#{<<"host">> => Authority}, #{scope => ?FUNCTION_NAME}),
 	{response, nofin, 200, _} = gun_pool:await(StreamRef4),
 	{ok, <<"Hello world!">>} = gun_pool:await_body(StreamRef4),
+	ok = gun_pool:stop_pool("localhost", Port, #{scope => ?FUNCTION_NAME}).
+
+max_event_size_h2(_) ->
+	doc("An HTTP/2 event over the limit resets the stream and releases "
+		"the pooled stream so a later request can use the connection."),
+	ProtoOpts = do_proto_opts(),
+	{ok, _} = cowboy:start_clear(?FUNCTION_NAME, [], ProtoOpts#{
+		max_concurrent_streams => 1
+	}),
+	Port = ranch:get_port(?FUNCTION_NAME),
+	Authority = ["localhost:", integer_to_binary(Port)],
+	{ok, ManagerPid} = gun_pool:start_pool("localhost", Port, #{
+		conn_opts => #{
+			protocols => [http2],
+			http2_opts => #{content_handlers => [gun_sse_h, gun_data_h]}
+		},
+		size => 1,
+		scope => ?FUNCTION_NAME
+	}),
+	gun_pool:await_up(ManagerPid),
+	{async, StreamRef} = gun_pool:get("/large-nofin",
+		#{<<"host">> => Authority}, #{scope => ?FUNCTION_NAME}),
+	{response, nofin, 200, _} = gun_pool:await(StreamRef),
+	{error, {stream_error, {stream_error, limit_reached, _}}}
+		= gun_pool:await(StreamRef),
+	{async, StreamRef2} = gun_pool:get("/",
+		#{<<"host">> => Authority}, #{scope => ?FUNCTION_NAME}),
+	{response, nofin, 200, _} = gun_pool:await(StreamRef2),
+	{ok, <<"Hello world!">>} = gun_pool:await_body(StreamRef2),
 	ok = gun_pool:stop_pool("localhost", Port, #{scope => ?FUNCTION_NAME}).
 
 max_streams_h2_size_1_retry(_) ->
