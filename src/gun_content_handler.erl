@@ -30,7 +30,10 @@
 -callback handle(fin | nofin, any(), State)
 	-> {ok, any(), non_neg_integer(), State}
 	| {done, non_neg_integer(), State}
+	| {error, atom(), string()}
 	when State::any().
+-callback check_options(map()) -> ok | error.
+-optional_callbacks([check_options/1]).
 
 -spec init(pid(), any(), cow_http:status(),
 	cow_http:headers(), State) -> State when State::state().
@@ -46,7 +49,9 @@ init(ReplyTo, StreamRef, Status, Headers, [Handler|Tail]) ->
 		disable -> init(ReplyTo, StreamRef, Status, Headers, Tail)
 	end.
 
--spec handle(fin | nofin, any(), State) -> {ok, non_neg_integer(), State} when State::state().
+-spec handle(fin | nofin, any(), State)
+	-> {ok, non_neg_integer(), State} | {error, atom(), string()}
+	when State::state().
 handle(IsFin, Data, State) ->
 	handle(IsFin, Data, State, 0, []).
 
@@ -57,7 +62,9 @@ handle(IsFin, Data0, [{Mod, State0}|Tail], Flow, Acc) ->
 		{ok, Data, Inc, State} ->
 			handle(IsFin, Data, Tail, Flow + Inc, [{Mod, State}|Acc]);
 		{done, Inc, State} ->
-			{ok, Flow + Inc, lists:reverse([{Mod, State}|Acc], Tail)}
+			{ok, Flow + Inc, lists:reverse([{Mod, State}|Acc], Tail)};
+		{error, Reason, Human} ->
+			{error, Reason, Human}
 	end.
 
 -spec check_option(list()) -> ok | error.
@@ -70,7 +77,16 @@ check_option1([]) ->
 	ok;
 check_option1([Atom|Tail]) when is_atom(Atom) ->
 	check_option1(Tail);
-check_option1([{Atom, #{}}|Tail]) when is_atom(Atom) ->
-	check_option1(Tail);
+check_option1([{Mod, Opts}|Tail]) when is_atom(Mod), is_map(Opts) ->
+	_ = code:ensure_loaded(Mod),
+	case erlang:function_exported(Mod, check_options, 1) of
+		true ->
+			case Mod:check_options(Opts) of
+				ok -> check_option1(Tail);
+				error -> error
+			end;
+		false ->
+			check_option1(Tail)
+	end;
 check_option1(_) ->
 	error.
