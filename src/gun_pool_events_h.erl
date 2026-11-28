@@ -86,7 +86,10 @@ request_end(Event=#{stream_ref := StreamRef}, State0=#{table := Tid}) ->
 			_ = ets:update_counter(Tid, self(), -1),
 			maps:remove(StreamRef, State0);
 		#{StreamRef := {nofin, IsFin}} ->
-			State0#{StreamRef => {fin, IsFin}}
+			State0#{StreamRef => {fin, IsFin}};
+		%% Cancel on HTTP/2 or HTTP/3 already released the slot.
+		_ ->
+			State0
 	end,
 	propagate(Event, State, ?FUNCTION_NAME).
 
@@ -117,6 +120,7 @@ response_end(Event=#{stream_ref := StreamRef}, State0=#{table := Tid}) ->
 			State0#{StreamRef => {IsFin, fin}};
 		%% A pushed stream calls response_end without request_start.
 		%% The ref is unknown, so the counter stays unchanged.
+		%% Cancel on HTTP/2 or HTTP/3 already released the slot.
 		_ ->
 			State0
 	end,
@@ -146,7 +150,19 @@ protocol_changed(Event, State) ->
 origin_changed(Event, State) ->
 	propagate(Event, State, ?FUNCTION_NAME).
 
-cancel(Event, State) ->
+%% HTTP/1.1 only silences the stream. The response still occupies
+%% the connection, so request_end and response_end release the slot.
+%% HTTP/2 and HTTP/3 retire the stream.
+cancel(Event=#{stream_ref := StreamRef, protocol := Protocol}, State0=#{table := Tid}) ->
+	State = case {Protocol, State0} of
+		{http, _} ->
+			State0;
+		{Proto, #{StreamRef := _}} when Proto =:= http2; Proto =:= http3 ->
+			_ = ets:update_counter(Tid, self(), -1),
+			maps:remove(StreamRef, State0);
+		{Proto, _} when Proto =:= http2; Proto =:= http3 ->
+			State0
+	end,
 	propagate(Event, State, ?FUNCTION_NAME).
 
 disconnect(Event, State=#{table := Tid}) ->

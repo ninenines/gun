@@ -454,7 +454,8 @@ cancel_event() :: #{
     stream_ref := gun:stream_ref(),
     reply_to := pid(),
     endpoint := local | remote,
-    reason := atom()
+    reason := atom(),
+    protocol := http | http2 | http3
 }
 
 cancel(cancel_event(), State) -> State

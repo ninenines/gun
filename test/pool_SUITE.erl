@@ -32,7 +32,8 @@ end_per_suite(_) ->
 		max_streams_h2_size_1,
 		max_streams_h2_size_2,
 		max_streams_h2_no_wait,
-		reconnect_h1
+		reconnect_h1,
+		cancel_h2_releases_stream
 	],
 	_ = [cowboy:stop_listener(Listener) || Listener <- ExtraListeners],
 	ok.
@@ -207,6 +208,52 @@ max_streams_h2_size_1(_) ->
 	[{async, _} = gun_pool:get("/delay", #{<<"host">> => Authority}) || _ <- lists:seq(1, 5)],
 	timer:sleep(500),
 	{error, no_connection_available, _} = gun_pool:get("/delay", #{<<"host">> => Authority}).
+
+cancel_h1_keeps_stream(Config) ->
+	doc("HTTP/1.1 cancel silences the stream. The response still occupies "
+		"the connection, so the pool keeps the slot."),
+	Port = config(port, Config),
+	Authority = ["localhost:", integer_to_binary(Port)],
+	{ok, ManagerPid} = gun_pool:start_pool("localhost", Port, #{
+		conn_opts => #{protocols => [http]},
+		scope => ?FUNCTION_NAME,
+		size => 1
+	}),
+	gun_pool:await_up(ManagerPid),
+	{async, StreamRef} = gun_pool:get("/delay",
+		#{<<"host">> => Authority}, #{scope => ?FUNCTION_NAME}),
+	ok = gun_pool:cancel(StreamRef),
+	{ok, #{state := stopping}} = gun_pool:stream_info(StreamRef),
+	{error, no_connection_available, _} = gun_pool:get("/",
+		#{<<"host">> => Authority}, #{scope => ?FUNCTION_NAME}),
+	ok = gun_pool:stop_pool("localhost", Port, #{scope => ?FUNCTION_NAME}).
+
+cancel_h2_releases_stream(_) ->
+	doc("HTTP/2 cancel retires the stream and releases the pooled slot, "
+		"including when the request body was not sent."),
+	ProtoOpts = do_proto_opts(),
+	{ok, _} = cowboy:start_clear(?FUNCTION_NAME, [], ProtoOpts#{
+		max_concurrent_streams => 1
+	}),
+	Port = ranch:get_port(?FUNCTION_NAME),
+	Authority = ["localhost:", integer_to_binary(Port)],
+	{ok, ManagerPid} = gun_pool:start_pool("localhost", Port, #{
+		conn_opts => #{protocols => [http2]},
+		size => 1,
+		scope => ?FUNCTION_NAME
+	}),
+	gun_pool:await_up(ManagerPid),
+	{async, StreamRef} = gun_pool:headers(<<"POST">>, "/delay",
+		#{<<"host">> => Authority}, #{scope => ?FUNCTION_NAME}),
+	{error, no_connection_available, _} = gun_pool:get("/",
+		#{<<"host">> => Authority}, #{scope => ?FUNCTION_NAME}),
+	ok = gun_pool:cancel(StreamRef),
+	{ok, undefined} = gun_pool:stream_info(StreamRef),
+	{async, StreamRef2} = gun_pool:get("/",
+		#{<<"host">> => Authority}, #{scope => ?FUNCTION_NAME}),
+	{response, nofin, 200, _} = gun_pool:await(StreamRef2),
+	{ok, <<"Hello world!">>} = gun_pool:await_body(StreamRef2),
+	ok = gun_pool:stop_pool("localhost", Port, #{scope => ?FUNCTION_NAME}).
 
 max_streams_h2_size_1_retry(_) ->
 	doc("Confirm connection checkout is retried when the maximum number "

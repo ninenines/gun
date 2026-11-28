@@ -288,7 +288,8 @@
 	stream_ref := gun:stream_ref(),
 	reply_to := pid(),
 	endpoint := local | remote,
-	reason := atom()
+	reason := atom(),
+	protocol := http | http2 | http3
 }.
 -export_type([cancel_event/0]).
 

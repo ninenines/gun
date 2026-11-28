@@ -1900,11 +1900,13 @@ cancel(Config) ->
 	StreamRef = gun:post(Pid, "/stream", []),
 	gun:cancel(Pid, StreamRef),
 	ReplyTo = self(),
+	Protocol = config(name, config(tc_group_properties, Config)),
 	#{
 		stream_ref := StreamRef,
 		reply_to := ReplyTo,
 		endpoint := local,
-		reason := cancel
+		reason := cancel,
+		protocol := Protocol
 	} = do_receive_event(?FUNCTION_NAME),
 	gun:close(Pid).
 
@@ -1915,11 +1917,13 @@ cancel_remote(Config) ->
 	{ok, _} = gun:await_up(Pid),
 	StreamRef = gun:post(Pid, "/stream", []),
 	ReplyTo = self(),
+	Protocol = config(name, config(tc_group_properties, Config)),
 	#{
 		stream_ref := StreamRef,
 		reply_to := ReplyTo,
 		endpoint := remote,
-		reason := _
+		reason := _,
+		protocol := Protocol
 	} = do_receive_event(cancel),
 	gun:close(Pid).
 
@@ -1950,7 +1954,8 @@ cancel_connect(Config) ->
 		stream_ref := StreamRef2,
 		reply_to := ReplyTo,
 		endpoint := local,
-		reason := cancel
+		reason := cancel,
+		protocol := Protocol
 	} = do_receive_event(cancel),
 	gun:close(ConnPid).
 
@@ -1980,7 +1985,8 @@ cancel_remote_connect(Config) ->
 		stream_ref := StreamRef2,
 		reply_to := ReplyTo,
 		endpoint := remote,
-		reason := _
+		reason := _,
+		protocol := Protocol
 	} = do_receive_event(cancel),
 	gun:close(ConnPid).
 
