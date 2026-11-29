@@ -156,6 +156,7 @@ http_opts() :: #{
     keepalive                   => timeout(),
     max_headers                 => non_neg_integer(),
     max_header_block_size       => non_neg_integer(),
+    max_informational           => non_neg_integer() | infinity,
     max_trailer_block_size      => non_neg_integer(),
     transform_header_name       => fun((binary()) -> binary()),
     version                     => 'HTTP/1.1' | 'HTTP/1.0'
@@ -209,6 +210,14 @@ too much data in memory when receiving HTTP response
 headers. When the buffer exceeds this limit Gun closes
 the connection with a `limit_reached` connection error.
 
+max_informational (8)::
+
+Maximum number of informational responses allowed for
+a stream before the final response. When the
+number of informational responses exceeds this limit
+Gun closes the connection with a `limit_reached`
+connection error.
+
 max_trailer_block_size (10000)::
 
 Maximum size in bytes of the response trailer block.
@@ -256,6 +265,7 @@ http2_opts() :: #{
     max_frame_size_sent            => 16384..16777215 | infinity,
     max_header_list_size           => 0..16#ffffffff | infinity,
     max_headers                    => non_neg_integer(),
+    max_informational              => non_neg_integer() | infinity,
     max_stream_window_size         => 0..16#7fffffff,
     preface_timeout                => timeout(),
     settings_timeout               => timeout(),
@@ -306,6 +316,14 @@ to the user when settings are changed by the server.
 max_header_list_size (32768)::
 
 Maximum size of the header fields block.
+
+max_informational (8)::
+
+Maximum number of informational responses allowed for
+a stream before the final response. When the
+number of informational responses exceeds this limit
+Gun resets the stream with an `enhance_your_calm`
+stream error.
 
 === opts()
 
@@ -673,6 +691,7 @@ By default no user option is defined.
 
 == Changelog
 
+* *2.9*: The `max_informational` option was added for HTTP/1.1 and HTTP/2.
 * *2.8*: The `max_header_list_size` HTTP/2 option was added.
 * *2.6*: The `max_headers` HTTP/1.1 option was added.
 * *2.5*: The `max_headers` HTTP/2 option was added.
