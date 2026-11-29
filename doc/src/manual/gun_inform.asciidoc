@@ -26,6 +26,11 @@ and provide no guarantees as to what the final response
 will be. An informational response always precedes the
 response to the original request.
 
+Gun accepts a limited number of informational responses
+per stream on HTTP/1.1 and HTTP/2. The
+link:man:gun(3)[gun(3)] option `max_informational`
+sets that limit.
+
 == Elements
 
 ConnPid::

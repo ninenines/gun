@@ -760,6 +760,119 @@ max_header_list_size_infinity(_) ->
 	{response, fin, 200, _} = gun:await(ConnPid, StreamRef),
 	gun:close(ConnPid).
 
+max_informational(_) ->
+	doc("The number of informational responses is limited so that "
+		"a peer cannot queue an unbounded series of gun_inform messages."),
+	{ok, _, OriginPort} = init_origin(tcp, http,
+		fun(_, _, ClientSocket, ClientTransport) ->
+			{ok, _} = ClientTransport:recv(ClientSocket, 0, 1000),
+			ok = ClientTransport:send(ClientSocket, lists:duplicate(9,
+				"HTTP/1.1 103 Early Hints\r\n\r\n"))
+		end),
+	{ok, ConnPid} = gun:open("localhost", OriginPort),
+	{ok, http} = gun:await_up(ConnPid),
+	StreamRef = gun:get(ConnPid, "/"),
+	_ = [begin
+		{inform, 103, _} = gun:await(ConnPid, StreamRef)
+	end || _ <- lists:seq(1, 8)],
+	{error, {connection_error, {connection_error, limit_reached, _}}}
+		= gun:await(ConnPid, StreamRef),
+	receive
+		{gun_down, ConnPid, http,
+				{error, {connection_error, limit_reached, _}}, _} ->
+			gun:close(ConnPid)
+	end.
+
+max_informational_http2(_) ->
+	doc("The number of informational responses is limited on HTTP/2. "
+		"The stream is reset and other requests on the connection continue."),
+	{ok, OriginPid, Port} = init_origin(tcp, http2, fun(_, _, Socket, Transport) ->
+		{Inform, _} = cow_hpack:encode([{<<":status">>, <<"103">>}]),
+		{Status, _} = cow_hpack:encode([{<<":status">>, <<"200">>}]),
+		%% Both requests are sent before the informational flood.
+		{ok, <<Len:24, 1:8, _:8, StreamID:32>>}
+			= Transport:recv(Socket, 9, 1000),
+		{ok, _} = Transport:recv(Socket, Len, 1000),
+		{ok, <<Len2:24, 1:8, _:8, StreamID2:32>>}
+			= Transport:recv(Socket, 9, 1000),
+		{ok, _} = Transport:recv(Socket, Len2, 1000),
+		ok = Transport:send(Socket, [
+			cow_http2:headers(StreamID, nofin, Inform)
+		|| _ <- lists:seq(1, 9)]),
+		%% ENHANCE_YOUR_CALM is error code 11.
+		{ok, <<4:24, 3:8, 0:8, StreamID:32, 11:32>>}
+			= Transport:recv(Socket, 13, 1000),
+		ok = Transport:send(Socket, cow_http2:headers(StreamID2, fin, Status)),
+		timer:sleep(1000)
+	end),
+	{ok, ConnPid} = gun:open("localhost", Port, #{
+		transport => tcp,
+		protocols => [http2]
+	}),
+	{ok, http2} = gun:await_up(ConnPid),
+	handshake_completed = receive_from(OriginPid),
+	StreamRef = gun:get(ConnPid, "/"),
+	StreamRef2 = gun:get(ConnPid, "/"),
+	_ = [begin
+		{inform, 103, _} = gun:await(ConnPid, StreamRef)
+	end || _ <- lists:seq(1, 8)],
+	{error, {stream_error, {stream_error, enhance_your_calm, _}}}
+		= gun:await(ConnPid, StreamRef),
+	{response, fin, 200, _} = gun:await(ConnPid, StreamRef2),
+	gun:close(ConnPid).
+
+max_informational_cookie(_) ->
+	doc("A rejected informational response does not update the cookie store."),
+	{ok, _, OriginPort} = init_origin(tcp, http,
+		fun(_, _, ClientSocket, ClientTransport) ->
+			{ok, _} = ClientTransport:recv(ClientSocket, 0, 1000),
+			ok = ClientTransport:send(ClientSocket,
+				"HTTP/1.1 103 Early Hints\r\nset-cookie: evil=1\r\n\r\n")
+		end),
+	{ok, ConnPid} = gun:open("localhost", OriginPort, #{
+		cookie_store => gun_cookies_list:init(),
+		http_opts => #{max_informational => 0}
+	}),
+	{ok, http} = gun:await_up(ConnPid),
+	StreamRef = gun:get(ConnPid, "/"),
+	{error, {connection_error, {connection_error, limit_reached, _}}}
+		= gun:await(ConnPid, StreamRef),
+	#{cookie_store := {gun_cookies_list, #{cookies := []}}} = gun:info(ConnPid),
+	receive
+		{gun_down, ConnPid, http,
+				{error, {connection_error, limit_reached, _}}, _} ->
+			gun:close(ConnPid)
+	end.
+
+max_informational_cookie_http2(_) ->
+	doc("A rejected HTTP/2 informational response does not update the cookie store."),
+	{ok, OriginPid, Port} = init_origin(tcp, http2, fun(_, _, Socket, Transport) ->
+		{Inform, _} = cow_hpack:encode([
+			{<<":status">>, <<"103">>},
+			{<<"set-cookie">>, <<"evil=1">>}
+		]),
+		{ok, <<Len:24, 1:8, _:8, StreamID:32>>}
+			= Transport:recv(Socket, 9, 1000),
+		{ok, _} = Transport:recv(Socket, Len, 1000),
+		ok = Transport:send(Socket, cow_http2:headers(StreamID, nofin, Inform)),
+		%% ENHANCE_YOUR_CALM is error code 11.
+		{ok, <<4:24, 3:8, 0:8, StreamID:32, 11:32>>}
+			= Transport:recv(Socket, 13, 1000)
+	end),
+	{ok, ConnPid} = gun:open("localhost", Port, #{
+		transport => tcp,
+		protocols => [http2],
+		cookie_store => gun_cookies_list:init(),
+		http2_opts => #{max_informational => 0}
+	}),
+	{ok, http2} = gun:await_up(ConnPid),
+	handshake_completed = receive_from(OriginPid),
+	StreamRef = gun:get(ConnPid, "/"),
+	{error, {stream_error, {stream_error, enhance_your_calm, _}}}
+		= gun:await(ConnPid, StreamRef),
+	#{cookie_store := {gun_cookies_list, #{cookies := []}}} = gun:info(ConnPid),
+	gun:close(ConnPid).
+
 max_header_list_size_trailers(_) ->
 	doc("The max_header_list_size HTTP/2 option resets the stream "
 	    "when trailers are larger than the limit. Later DATA on that "

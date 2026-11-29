@@ -79,6 +79,9 @@
 	%% Content handlers state.
 	handler_state :: undefined | gun_content_handler:state(),
 
+	%% Informational responses received for this stream.
+	inform_count = 0 :: non_neg_integer(),
+
 	%% CONNECT tunnel.
 	tunnel :: undefined | #tunnel{}
 }).
@@ -157,6 +160,10 @@ do_check_options([{keepalive, K}|Opts]) when is_integer(K), K > 0 ->
 do_check_options([{keepalive_tolerance, K}|Opts]) when is_integer(K), K >= 0 ->
 	do_check_options(Opts);
 do_check_options([{notify_settings_changed, B}|Opts]) when is_boolean(B) ->
+	do_check_options(Opts);
+do_check_options([{max_informational, infinity}|Opts]) ->
+	do_check_options(Opts);
+do_check_options([{max_informational, M}|Opts]) when is_integer(M), M >= 0 ->
 	do_check_options(Opts);
 do_check_options([Opt={Name, _}|Opts]) ->
 	%% We blindly accept all cow_http2_machine options.
@@ -561,21 +568,55 @@ headers_frame(State0=#http2_state{opts=Opts},
 		path=Path,
 		tunnel=Tunnel
 	} = Stream,
+	if
+		Status >= 100, Status =< 199 ->
+			headers_frame_inform(State0, Stream, Status, Headers,
+				CookieStore0, EvHandler, EvHandlerState0);
+		true ->
+			CookieStore = gun_cookies:set_cookie_header(scheme(State0),
+				Authority, Path, Status, Headers, CookieStore0, Opts),
+			{StateOrError, EvHandlerState} = if
+				Status >= 200, Status =< 299, element(#tunnel.state, Tunnel) =:= requested, IsFin =:= nofin ->
+					headers_frame_connect(State0, Stream, Status, Headers, EvHandler, EvHandlerState0);
+				true ->
+					headers_frame_response(State0, Stream, IsFin, Status, Headers, EvHandler, EvHandlerState0)
+			end,
+			{StateOrError, CookieStore, EvHandlerState}
+	end.
+
+headers_frame_inform(State0=#http2_state{opts=Opts, http2_machine=HTTP2Machine0},
+		Stream0=#stream{id=StreamID, ref=StreamRef, reply_to=ReplyTo, inform_count=Count0},
+		Status, Headers, CookieStore0, EvHandler, EvHandlerState0) ->
+	Count = Count0 + 1,
+	case maps:get(max_informational, Opts, 8) of
+		Max when Count =< Max ->
+			headers_frame_inform1(State0, Stream0, Count, Status, Headers,
+				CookieStore0, EvHandler, EvHandlerState0);
+		_ ->
+			{ok, HTTP2Machine} = cow_http2_machine:reset_stream(StreamID, HTTP2Machine0),
+			State1 = State0#http2_state{http2_machine=HTTP2Machine},
+			case reset_stream(State1, StreamID, {stream_error, enhance_your_calm,
+					"The number of informational responses exceeds the configured limit."}) of
+				{state, State} ->
+					EvHandlerState1 = EvHandler:cancel(#{
+						stream_ref => stream_ref(State, StreamRef),
+						reply_to => ReplyTo,
+						endpoint => local,
+						reason => enhance_your_calm,
+						protocol => http2
+					}, EvHandlerState0),
+					{{state, State}, CookieStore0, EvHandlerState1};
+				Error={error, _} ->
+					{Error, CookieStore0, EvHandlerState0}
+			end
+	end.
+
+headers_frame_inform1(State0=#http2_state{opts=Opts},
+		Stream0=#stream{ref=StreamRef, reply_to=ReplyTo, authority=Authority, path=Path},
+		Count, Status, Headers, CookieStore0, EvHandler, EvHandlerState0) ->
 	CookieStore = gun_cookies:set_cookie_header(scheme(State0),
 		Authority, Path, Status, Headers, CookieStore0, Opts),
-	{StateOrError, EvHandlerState} = if
-		Status >= 100, Status =< 199 ->
-			headers_frame_inform(State0, Stream, Status, Headers, EvHandler, EvHandlerState0);
-		Status >= 200, Status =< 299, element(#tunnel.state, Tunnel) =:= requested, IsFin =:= nofin ->
-			headers_frame_connect(State0, Stream, Status, Headers, EvHandler, EvHandlerState0);
-		true ->
-			headers_frame_response(State0, Stream, IsFin, Status, Headers, EvHandler, EvHandlerState0)
-	end,
-	{StateOrError, CookieStore, EvHandlerState}.
-
-headers_frame_inform(State, #stream{ref=StreamRef, reply_to=ReplyTo},
-		Status, Headers, EvHandler, EvHandlerState0) ->
-	RealStreamRef = stream_ref(State, StreamRef),
+	RealStreamRef = stream_ref(State0, StreamRef),
 	gun:reply(ReplyTo, {gun_inform, self(), RealStreamRef, Status, Headers}),
 	EvHandlerState = EvHandler:response_inform(#{
 		stream_ref => RealStreamRef,
@@ -583,7 +624,8 @@ headers_frame_inform(State, #stream{ref=StreamRef, reply_to=ReplyTo},
 		status => Status,
 		headers => Headers
 	}, EvHandlerState0),
-	{{state, State}, EvHandlerState}.
+	State = store_stream(State0, Stream0#stream{inform_count=Count}),
+	{{state, State}, CookieStore, EvHandlerState}.
 
 headers_frame_connect(State0=#http2_state{http2_machine=HTTP2Machine0},
 		Stream=#stream{id=StreamID, ref=StreamRef, reply_to=ReplyTo, tunnel=#tunnel{
