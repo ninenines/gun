@@ -82,6 +82,9 @@
 	%% Informational responses received for this stream.
 	inform_count = 0 :: non_neg_integer(),
 
+	%% Pushed streams accepted for this request.
+	pushed_count = 0 :: non_neg_integer(),
+
 	%% CONNECT tunnel.
 	tunnel :: undefined | #tunnel{}
 }).
@@ -164,6 +167,10 @@ do_check_options([{notify_settings_changed, B}|Opts]) when is_boolean(B) ->
 do_check_options([{max_informational, infinity}|Opts]) ->
 	do_check_options(Opts);
 do_check_options([{max_informational, M}|Opts]) when is_integer(M), M >= 0 ->
+	do_check_options(Opts);
+do_check_options([{max_pushed_streams, infinity}|Opts]) ->
+	do_check_options(Opts);
+do_check_options([{max_pushed_streams, M}|Opts]) when is_integer(M), M >= 0 ->
 	do_check_options(Opts);
 do_check_options([Opt={Name, _}|Opts]) ->
 	%% We blindly accept all cow_http2_machine options.
@@ -892,11 +899,10 @@ push_promise_frame(State=#http2_state{socket=Socket, transport=Transport,
 			method := PromisedMethod, scheme := PromisedScheme,
 			authority := PromisedAuthority, path := PromisedPath},
 		EvHandler, EvHandlerState0) ->
-	#stream{
+	Stream = #stream{
 		ref=StreamRef,
 		authority=Authority,
-		reply_to=ReplyTo,
-		flow=InitialFlow
+		reply_to=ReplyTo
 	} = get_stream_by_id(State, StreamID),
 	Scheme = scheme(State),
 	%% We cancel the push_promise immediately when we are shutting
@@ -912,41 +918,78 @@ push_promise_frame(State=#http2_state{socket=Socket, transport=Transport,
 		_ ->
 			cancel
 	end,
-	PromisedStreamRef = make_ref(),
-	RealPromisedStreamRef = stream_ref(State, PromisedStreamRef),
-	URI = iolist_to_binary([PromisedScheme, <<"://">>, PromisedAuthority, PromisedPath]),
 	PushPromiseEvent0 = #{
 		stream_ref => stream_ref(State, StreamRef),
 		reply_to => ReplyTo,
 		method => PromisedMethod,
-		uri => URI,
+		uri => iolist_to_binary([PromisedScheme, <<"://">>, PromisedAuthority, PromisedPath]),
 		headers => Headers
 	},
-	PushPromiseEvent = case OKOrError of
-		ok ->
-			gun:reply(ReplyTo, {gun_push, self(), stream_ref(State, StreamRef),
-				RealPromisedStreamRef, PromisedMethod, URI, Headers}),
-			PushPromiseEvent0#{promised_stream_ref => RealPromisedStreamRef};
-		_ ->
-			PushPromiseEvent0
-	end,
-	EvHandlerState = EvHandler:push_promise_end(PushPromiseEvent, EvHandlerState0),
 	case OKOrError of
 		ok ->
-			NewStream = #stream{
-				id=PromisedStreamID, ref=PromisedStreamRef,
-				reply_to=ReplyTo, flow=InitialFlow,
-				authority=PromisedAuthority, path=PromisedPath
-			},
-			{{state, create_stream(State, NewStream)}, EvHandlerState};
+			push_promise_frame1(State, Stream, PromisedStreamID,
+				PromisedMethod, PromisedAuthority, PromisedPath,
+				PushPromiseEvent0, EvHandler, EvHandlerState0);
 		%% Invalid push_promise gets canceled immediately.
 		_ ->
+			EvHandlerState = EvHandler:push_promise_end(PushPromiseEvent0, EvHandlerState0),
 			{ok, HTTP2Machine} = cow_http2_machine:reset_stream(PromisedStreamID, HTTP2Machine0),
 			case Transport:send(Socket, cow_http2:rst_stream(PromisedStreamID, OKOrError)) of
 				ok ->
 					{{state, State#http2_state{http2_machine=HTTP2Machine}}, EvHandlerState};
 				Error={error, _} ->
 					{Error, EvHandlerState}
+			end
+	end.
+
+push_promise_frame1(State=#http2_state{opts=Opts, http2_machine=HTTP2Machine0},
+		Stream=#stream{id=StreamID, ref=StreamRef, reply_to=ReplyTo,
+			flow=InitialFlow, pushed_count=Count0},
+		PromisedStreamID, PromisedMethod, PromisedAuthority, PromisedPath,
+		PushPromiseEvent0, EvHandler, EvHandlerState0) ->
+	Count = Count0 + 1,
+	%% Pushes already accepted stay open.
+	case maps:get(max_pushed_streams, Opts, 8) of
+		Max when Count =< Max ->
+			#{uri := URI, headers := Headers} = PushPromiseEvent0,
+			PromisedStreamRef = make_ref(),
+			RealPromisedStreamRef = stream_ref(State, PromisedStreamRef),
+			gun:reply(ReplyTo, {gun_push, self(), stream_ref(State, StreamRef),
+				RealPromisedStreamRef, PromisedMethod, URI, Headers}),
+			EvHandlerState = EvHandler:push_promise_end(PushPromiseEvent0#{
+				promised_stream_ref => RealPromisedStreamRef
+			}, EvHandlerState0),
+			NewStream = #stream{
+				id=PromisedStreamID, ref=PromisedStreamRef,
+				reply_to=ReplyTo, flow=InitialFlow,
+				authority=PromisedAuthority, path=PromisedPath
+			},
+			State1 = store_stream(State, Stream#stream{pushed_count=Count}),
+			{{state, create_stream(State1, NewStream)}, EvHandlerState};
+		_ ->
+			EvHandlerState1 = EvHandler:push_promise_end(PushPromiseEvent0, EvHandlerState0),
+			{ok, HTTP2Machine1} = cow_http2_machine:reset_stream(PromisedStreamID, HTTP2Machine0),
+			{ok, HTTP2Machine} = cow_http2_machine:reset_stream(StreamID, HTTP2Machine1),
+			State1 = State#http2_state{http2_machine=HTTP2Machine},
+			StreamError = {stream_error, enhance_your_calm,
+				"The number of pushed streams exceeds the configured limit."},
+			case reset_stream(State1, PromisedStreamID, StreamError) of
+				{state, State2} ->
+					case reset_stream(State2, StreamID, StreamError) of
+						{state, State3} ->
+							EvHandlerState = EvHandler:cancel(#{
+								stream_ref => stream_ref(State3, StreamRef),
+								reply_to => ReplyTo,
+								endpoint => local,
+								reason => enhance_your_calm,
+								protocol => http2
+							}, EvHandlerState1),
+							{{state, State3}, EvHandlerState};
+						Error={error, _} ->
+							{Error, EvHandlerState1}
+					end;
+				Error={error, _} ->
+					{Error, EvHandlerState1}
 			end
 	end.
 

@@ -266,6 +266,7 @@ http2_opts() :: #{
     max_header_list_size           => 0..16#ffffffff | infinity,
     max_headers                    => non_neg_integer(),
     max_informational              => non_neg_integer() | infinity,
+    max_pushed_streams             => non_neg_integer() | infinity,
     max_stream_window_size         => 0..16#7fffffff,
     preface_timeout                => timeout(),
     settings_timeout               => timeout(),
@@ -323,6 +324,13 @@ Maximum number of informational responses allowed for
 a stream before the final response. When the
 number of informational responses exceeds this limit
 Gun resets the stream with an `enhance_your_calm`
+stream error.
+
+max_pushed_streams (8)::
+
+Maximum number of pushed streams accepted for a request.
+When the number of pushed streams exceeds this limit
+Gun resets that request stream with an `enhance_your_calm`
 stream error.
 
 === opts()
@@ -691,6 +699,7 @@ By default no user option is defined.
 
 == Changelog
 
+* *2.9*: The `max_pushed_streams` option was added for HTTP/2.
 * *2.9*: The `max_informational` option was added for HTTP/1.1 and HTTP/2.
 * *2.8*: The `max_header_list_size` HTTP/2 option was added.
 * *2.6*: The `max_headers` HTTP/1.1 option was added.
