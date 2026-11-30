@@ -873,6 +873,58 @@ max_informational_cookie_http2(_) ->
 	#{cookie_store := {gun_cookies_list, #{cookies := []}}} = gun:info(ConnPid),
 	gun:close(ConnPid).
 
+max_pushed_streams(_) ->
+	doc("The number of pushed streams is limited on HTTP/2. "
+		"The request stream is reset and other requests on the connection continue."),
+	{ok, OriginPid, Port} = init_origin(tcp, http2, fun(_, _, Socket, Transport) ->
+		%% Both requests are sent before the push flood.
+		{ok, <<Len:24, 1:8, _:8, StreamID:32>>}
+			= Transport:recv(Socket, 9, 1000),
+		{ok, ReqBlock} = Transport:recv(Socket, Len, 1000),
+		{ok, <<Len2:24, 1:8, _:8, StreamID2:32>>}
+			= Transport:recv(Socket, 9, 1000),
+		{ok, _} = Transport:recv(Socket, Len2, 1000),
+		{ReqHeaders, _} = cow_hpack:decode(ReqBlock),
+		{_, Scheme} = lists:keyfind(<<":scheme">>, 1, ReqHeaders),
+		{_, Authority} = lists:keyfind(<<":authority">>, 1, ReqHeaders),
+		{Promise, _} = cow_hpack:encode([
+			{<<":method">>, <<"GET">>},
+			{<<":scheme">>, Scheme},
+			{<<":authority">>, Authority},
+			{<<":path">>, <<"/">>}
+		]),
+		{Status, _} = cow_hpack:encode([{<<":status">>, <<"200">>}]),
+		%% Ten promises. The ninth crosses the default limit of 8.
+		%% The tenth is a further promise after that parent is reset.
+		ok = Transport:send(Socket, [
+			cow_http2:push_promise(StreamID, PromisedID, Promise)
+		|| PromisedID <- lists:seq(2, 20, 2)]),
+		%% ENHANCE_YOUR_CALM is error code 11. CANCEL is 8.
+		{ok, <<4:24, 3:8, 0:8, 18:32, 11:32>>}
+			= Transport:recv(Socket, 13, 1000),
+		{ok, <<4:24, 3:8, 0:8, StreamID:32, 11:32>>}
+			= Transport:recv(Socket, 13, 1000),
+		{ok, <<4:24, 3:8, 0:8, 20:32, 8:32>>}
+			= Transport:recv(Socket, 13, 1000),
+		ok = Transport:send(Socket, cow_http2:headers(StreamID2, fin, Status)),
+		timer:sleep(1000)
+	end),
+	{ok, ConnPid} = gun:open("localhost", Port, #{
+		transport => tcp,
+		protocols => [http2]
+	}),
+	{ok, http2} = gun:await_up(ConnPid),
+	handshake_completed = receive_from(OriginPid),
+	StreamRef = gun:get(ConnPid, "/"),
+	StreamRef2 = gun:get(ConnPid, "/"),
+	_ = [begin
+		{push, _, <<"GET">>, _, _} = gun:await(ConnPid, StreamRef)
+	end || _ <- lists:seq(1, 8)],
+	{error, {stream_error, {stream_error, enhance_your_calm, _}}}
+		= gun:await(ConnPid, StreamRef),
+	{response, fin, 200, _} = gun:await(ConnPid, StreamRef2),
+	gun:close(ConnPid).
+
 max_header_list_size_trailers(_) ->
 	doc("The max_header_list_size HTTP/2 option resets the stream "
 	    "when trailers are larger than the limit. Later DATA on that "
