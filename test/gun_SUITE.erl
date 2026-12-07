@@ -679,7 +679,8 @@ max_header_block_size(_) ->
 				"content-length: 0\r\n"
 			),
 			%% Now send a huge chunk that does not contain the terminator.
-			ok = ClientTransport:send(ClientSocket, [
+			%% Gun may close the connection before everything was sent.
+			_ = ClientTransport:send(ClientSocket, [
 				"x-gun: ",
 				lists:duplicate(20000, <<"0123456789ABCDEF">>),
 				"\r\n"
