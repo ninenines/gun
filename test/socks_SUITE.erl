@@ -639,3 +639,204 @@ do_socks5_through_h2_connect_proxy(_OriginScheme, OriginTransport, ProxyScheme, 
 		}]
 	}} = gun:stream_info(ConnPid, ProxiedStreamRef),
 	gun:close(ConnPid).
+
+%% SOCKS replies are a byte stream, independently of TCP packet boundaries.
+
+fragmented_method_reply(_) ->
+	doc("A split SOCKS5 method-selection reply must complete without crashing."),
+	do_handshake_regression(method).
+
+fragmented_auth_reply(_) ->
+	doc("A split RFC1929 authentication reply must complete without crashing."),
+	do_handshake_regression(auth).
+
+fragmented_connect_reply(_) ->
+	doc("A split SOCKS5 CONNECT reply must complete without crashing."),
+	do_handshake_regression(connect).
+
+complete_handshake(_) ->
+	doc("The same SOCKS5 replies without fragmentation establish a usable tunnel."),
+	do_handshake_regression(complete).
+
+crash_report_redacts_credentials(_) ->
+	doc("A connection crash report must not expose SOCKS username/password options."),
+	do_with_handshake_peer(complete, fun(ConnPid, _Peer, _Monitor, CaptureTag) ->
+		do_assert_tunnel(ConnPid),
+		Monitor = monitor(process, ConnPid),
+		%% Independent of malformed input or the fragmented-handshake defect.
+		ok = sys:terminate(ConnPid, socks_report_regression, 5000),
+		receive
+			{'DOWN', Monitor, process, ConnPid, _} -> ok
+		after 5000 -> ct:fail(crash_not_observed)
+		end,
+		%% The synchronous logger handler sends only booleans, never the report.
+		Reports = do_collect_reports(CaptureTag, []),
+		case lists:any(fun(#{termination := Termination}) -> Termination end, Reports) of
+			true -> ok;
+			false -> ct:fail(termination_report_not_captured)
+		end,
+		UserExposed = lists:any(fun(#{username := Value}) -> Value end, Reports),
+		PassExposed = lists:any(fun(#{password := Value}) -> Value end, Reports),
+		case {UserExposed, PassExposed} of
+			{false, false} -> ok;
+			_ -> ct:fail({socks_credentials_disclosed_in_crash_report,
+				#{username => UserExposed, password => PassExposed}})
+		end
+	end).
+
+do_handshake_regression(Part) ->
+	do_with_handshake_peer(Part, fun(ConnPid, Peer, _Monitor, CaptureTag) ->
+		case Part of
+			complete -> ok;
+			_ ->
+				receive
+					{Peer, {fragment, Part, First}} ->
+						%% Observe dequeue of this exact fragment, then synchronize
+						%% with completion of its handling before releasing the tail.
+						receive
+							{trace, ConnPid, 'receive', {tcp, _, First}} -> ok
+						after 5000 -> ct:fail({fragment_not_received, Part})
+						end,
+						try sys:get_state(ConnPid, 5000) of
+							_ -> ok
+						catch exit:_ ->
+							Reports = do_collect_reports(CaptureTag, []),
+							FunctionClause = lists:any(fun(#{function_clause := Value}) -> Value end, Reports),
+							ct:fail({incomplete_reply_crashed_connection, Part,
+								#{function_clause => FunctionClause}})
+						end,
+						Peer ! {self(), continue}
+				after 5000 -> ct:fail({fragment_not_sent, Part})
+				end
+		end,
+		do_assert_tunnel(ConnPid)
+	end).
+
+do_assert_tunnel(ConnPid) ->
+	case gun:await(ConnPid, undefined, 5000) of
+		{up, raw} -> ok;
+		_ -> ct:fail(tunnel_not_established)
+	end,
+	gun:data(ConnPid, undefined, nofin, <<"probe">>),
+	case gun:await(ConnPid, undefined, 5000) of
+		{data, nofin, <<"probe">>} -> ok;
+		_ -> ct:fail(tunnel_not_usable)
+	end.
+
+do_with_handshake_peer(Part, Test) ->
+	{ok, ListenSocket} = gen_tcp:listen(0,
+		[binary, {active, false}, {ip, {127,0,0,1}}, {nodelay, true}]),
+	{ok, {_, Port}} = inet:sockname(ListenSocket),
+	Parent = self(),
+	Suffix = integer_to_binary(erlang:unique_integer([positive])),
+	User = <<"gun-socks-test-user-6f3432-", Suffix/binary>>,
+	Pass = <<"gun-socks-test-pass-c9a07d-", Suffix/binary>>,
+	{Peer, PeerMonitor} = spawn_monitor(fun() ->
+		do_handshake_peer(Parent, ListenSocket, User, Pass)
+	end),
+	try
+		{ok, ConnPid} = gun:open({127,0,0,1}, Port, #{retry => 0, supervise => false,
+			protocols => [{socks, #{auth => [{username_password, User, Pass}],
+				host => "origin.invalid", port => 80, transport => tcp, protocols => [raw]}}]}),
+		unlink(ConnPid),
+		Monitor = monitor(process, ConnPid),
+		try
+			{ok, socks} = gun:await_up(ConnPid, 5000),
+			receive {Peer, ready} -> ok after 5000 -> ct:fail(peer_not_ready) end,
+			{Capture, CaptureMonitor, CaptureTag} = gun_socks_report_h:start_capture(ConnPid, User, Pass),
+			try
+				1 = erlang:trace(ConnPid, true, ['receive']),
+				Peer ! {Parent, run, Part},
+				Test(ConnPid, Peer, Monitor, CaptureTag)
+			after
+				try do_close_connection(ConnPid, Monitor)
+				after gun_socks_report_h:stop_capture(Capture, CaptureMonitor, CaptureTag)
+				end
+			end
+		after
+			case is_process_alive(ConnPid) of
+				true -> sys:terminate(ConnPid, normal, 5000);
+				false -> ok
+			end,
+			demonitor(Monitor, [flush]),
+			do_flush_trace(ConnPid)
+		end
+	after
+		ok = gen_tcp:close(ListenSocket),
+		Peer ! {Parent, stop},
+		receive
+			{'DOWN', PeerMonitor, process, Peer, normal} ->
+				ct:log("Fixture cleanup complete: connection/peer down, listener closed, Logger restored.");
+			{'DOWN', PeerMonitor, process, Peer, _} -> ct:fail(peer_cleanup_failed)
+		after 5000 ->
+			exit(Peer, kill),
+			receive {'DOWN', PeerMonitor, process, Peer, _} -> ok end,
+			ct:fail(peer_cleanup_timeout)
+		end
+	end.
+
+do_close_connection(ConnPid, Monitor) ->
+	case is_process_alive(ConnPid) of
+		true -> sys:terminate(ConnPid, normal, 5000);
+		false -> ok
+	end,
+	receive {'DOWN', Monitor, process, ConnPid, _} -> ok
+	after 5000 -> ct:fail(connection_cleanup_timeout)
+	end.
+
+do_flush_trace(ConnPid) ->
+	receive {trace, ConnPid, _, _} -> do_flush_trace(ConnPid)
+	after 0 -> ok
+	end.
+
+do_collect_reports(Tag, Acc) ->
+	receive {Tag, Report} -> do_collect_reports(Tag, [Report|Acc])
+	after 0 -> Acc
+	end.
+
+do_handshake_peer(Parent, ListenSocket, User, Pass) ->
+	OwnerMonitor = monitor(process, Parent),
+	case gen_tcp:accept(ListenSocket, 5000) of
+		{ok, Socket} ->
+			try
+				{ok, <<5,1,2>>} = gen_tcp:recv(Socket, 3, 5000),
+				Parent ! {self(), ready},
+				Part = receive
+					{Parent, run, Value} -> Value;
+					{Parent, stop} -> throw(stop);
+					{'DOWN', OwnerMonitor, process, Parent, _} -> throw(stop)
+				after 5000 -> error(peer_start_timeout)
+				end,
+				do_handshake_reply(Parent, OwnerMonitor, Socket, method, <<5,2>>, Part),
+				{ok, <<1, UserLen>>} = gen_tcp:recv(Socket, 2, 5000),
+				{ok, User} = gen_tcp:recv(Socket, UserLen, 5000),
+				{ok, <<PassLen>>} = gen_tcp:recv(Socket, 1, 5000),
+				{ok, Pass} = gen_tcp:recv(Socket, PassLen, 5000),
+				do_handshake_reply(Parent, OwnerMonitor, Socket, auth, <<1,0>>, Part),
+				{ok, <<5,1,0,3,HostLen>>} = gen_tcp:recv(Socket, 5, 5000),
+				{ok, <<"origin.invalid", 80:16>>} = gen_tcp:recv(Socket, HostLen + 2, 5000),
+				do_handshake_reply(Parent, OwnerMonitor, Socket, connect,
+					<<5,0,0,1,127,0,0,1,6553:16>>, Part),
+				{ok, <<"probe">>} = gen_tcp:recv(Socket, 5, 5000),
+				ok = gen_tcp:send(Socket, <<"probe">>),
+				{error, closed} = gen_tcp:recv(Socket, 0, 5000)
+			catch throw:stop -> ok
+			after ok = gen_tcp:close(Socket), demonitor(OwnerMonitor, [flush])
+			end;
+		{error, closed} -> ok
+	end.
+
+do_handshake_reply(Parent, OwnerMonitor, Socket, Phase, Reply, Part) ->
+	case Part of
+		Phase ->
+			<<First:1/binary, Tail/binary>> = Reply,
+			ok = gen_tcp:send(Socket, First),
+			Parent ! {self(), {fragment, Phase, First}},
+			receive
+				{Parent, continue} -> gen_tcp:send(Socket, Tail);
+				{Parent, stop} -> throw(stop);
+				{'DOWN', OwnerMonitor, process, Parent, _} -> throw(stop)
+			after 5000 -> error(fragment_barrier_timeout)
+			end;
+		_ -> gen_tcp:send(Socket, Reply)
+	end.
