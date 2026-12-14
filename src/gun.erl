@@ -241,6 +241,7 @@
 	keepalive => timeout(),
 	keepalive_tolerance => non_neg_integer(),
 	notify_settings_changed => boolean(),
+	notify_goaway => boolean(),
 
 	%% Options copied from cow_http2_machine.
 	connection_window_margin_size => 0..16#7fffffff,

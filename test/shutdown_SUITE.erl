@@ -455,6 +455,53 @@ http2_server_goaway_one_stream(_) ->
 	{response, fin, 200, _} = gun:await(ConnPid, StreamRef),
 	gun_is_down(ConnPid, ConnRef, normal).
 
+http2_server_goaway_notify_enabled(_) ->
+	doc("HTTP/2: Confirm that a gun_notify message is sent when receiving "
+		"a GOAWAY frame with the notify_goaway option enabled."),
+	do_http2_server_goaway_notify(true).
+
+http2_server_goaway_notify_disabled(_) ->
+	doc("HTTP/2: Confirm that no gun_notify message is sent when receiving "
+		"a GOAWAY frame with the notify_goaway option disabled."),
+	do_http2_server_goaway_notify(false).
+
+do_http2_server_goaway_notify(Notify) ->
+	DebugData = <<"The connection is going away.">>,
+	{ok, OriginPid, OriginPort} = init_origin(tcp, http2, fun(_, _, Socket, Transport) ->
+		receive go_away -> ok end,
+		Transport:send(Socket, cow_http2:goaway(3, no_error, DebugData)),
+		timer:sleep(500)
+	end),
+	{ok, ConnPid} = gun:open("localhost", OriginPort, #{
+		protocols => [http2],
+		http2_opts => #{notify_goaway => Notify},
+		retry => 0
+	}),
+	{ok, http2} = gun:await_up(ConnPid),
+	ConnRef = monitor(process, ConnPid),
+	OriginPid ! go_away,
+	case Notify of
+		true ->
+			receive
+				{gun_notify, ConnPid, goaway, #{
+					last_stream_id := 3,
+					error_code := no_error,
+					debug_data := DebugData
+				}} ->
+					gun_is_down(ConnPid, ConnRef, normal)
+			after 5000 ->
+				error(timeout)
+			end;
+		false ->
+			gun_is_down(ConnPid, ConnRef, normal),
+			receive
+				{gun_notify, ConnPid, goaway, _} ->
+					error(unexpected_goaway_notification)
+			after 100 ->
+				ok
+			end
+	end.
+
 http2_server_goaway_many_streams(_) ->
 	doc("HTTP/2: Confirm that the Gun process shuts down gracefully "
 		"when receiving a GOAWAY frame with many active streams and "
