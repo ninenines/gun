@@ -1,0 +1,61 @@
+[appendix]
+== Migrating from Gun 2.8 to 2.9
+
+Gun 2.9 is a maintenance release. It
+adds limits for informational responses,
+server push and Server-Sent Events.
+
+Gun 2.9 updates Cowlib to 2.23.0.
+Both applications must be updated as they
+both contain security fixes.
+
+Gun 2.9 requires Erlang/OTP 27.0 or greater.
+
+=== Features added
+
+* Potential incompatibility: the new HTTP/1.1
+  and HTTP/2 option `max_informational`
+  limit the number of informational responses.
+  It defaults to 8.
+
+* Potential incompatibility: the HTTP/2
+  option `max_pushed_streams` limits the
+  number of server pushes. It defaults to 8.
+
+* Potential incompatibility: `gun_sse_h`
+  now rejects an event larger than
+  `max_event_size`. It defaults to 10240 bytes.
+
+* The `cancel` event now includes `protocol`:
+  one of `http`, `http2` or `http3`.
+
+* Update Cowlib to 2.23.0.
+
+=== Optimisations
+
+* Finding the end of a line while parsing
+  Server-Sent Events has been optimised.
+
+=== Defense-in-depth
+
+* HTTP method, request path, request query,
+  request headers, request authority and
+  CONNECT destinations are now strictly
+  validated when checking for `invalid_request_headers`.
+
+* HTTP/1 reason-phrase is now strictly validated.
+
+* HTTP response field names and values are now
+  strictly validated.
+
+* HTTP/2+ now validate `:path` strictly in
+  server push.
+
+* HTTP/2+ now reject multiple `host` fields
+  in server push. `host` must match `:authority`
+  if present.
+
+=== Other bugs fixed
+
+* A tunneled TLS handshake over a cleartext
+  proxy now properly checks the origin.
