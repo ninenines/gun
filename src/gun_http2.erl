@@ -509,27 +509,17 @@ data_frame1(State0, StreamID, IsFin, Data, EvHandler, EvHandlerState0,
 	end.
 
 %% The handler state from this read is dropped. The body did not complete.
-content_handler_error(State0, #stream{id=StreamID, ref=StreamRef, reply_to=ReplyTo},
+content_handler_error(State0, #stream{id=StreamID},
 		Reason, Human, CookieStore, EvHandler, EvHandlerState0) ->
 	case update_window(State0) of
 		{state, State1=#http2_state{http2_machine=HTTP2Machine0}} ->
 			{ok, HTTP2Machine} = cow_http2_machine:reset_stream(StreamID, HTTP2Machine0),
 			State2 = State1#http2_state{http2_machine=HTTP2Machine},
 			%% RST_STREAM cancel. The owner sees the handler reason.
-			case reset_stream(State2, StreamID, {stream_error, cancel, Human},
-					{stream_error, Reason, Human}) of
-				{state, State} ->
-					EvHandlerState = EvHandler:cancel(#{
-						stream_ref => stream_ref(State, StreamRef),
-						reply_to => ReplyTo,
-						endpoint => local,
-						reason => cancel,
-						protocol => http2
-					}, EvHandlerState0),
-					{{state, State}, CookieStore, EvHandlerState};
-				Error={error, _} ->
-					{Error, CookieStore, EvHandlerState0}
-			end;
+			{StateOrError, EvHandlerState} = reset_stream(State2, StreamID,
+				{stream_error, cancel, Human}, {stream_error, Reason, Human},
+				EvHandler, EvHandlerState0),
+			{StateOrError, CookieStore, EvHandlerState};
 		Error={error, _} ->
 			{Error, CookieStore, EvHandlerState0}
 	end.
@@ -637,7 +627,7 @@ headers_frame(State0=#http2_state{opts=Opts},
 	end.
 
 headers_frame_inform(State0=#http2_state{opts=Opts, http2_machine=HTTP2Machine0},
-		Stream0=#stream{id=StreamID, ref=StreamRef, reply_to=ReplyTo, inform_count=Count0},
+		Stream0=#stream{id=StreamID, inform_count=Count0},
 		Status, Headers, CookieStore0, EvHandler, EvHandlerState0) ->
 	Count = Count0 + 1,
 	case maps:get(max_informational, Opts, 8) of
@@ -647,20 +637,11 @@ headers_frame_inform(State0=#http2_state{opts=Opts, http2_machine=HTTP2Machine0}
 		_ ->
 			{ok, HTTP2Machine} = cow_http2_machine:reset_stream(StreamID, HTTP2Machine0),
 			State1 = State0#http2_state{http2_machine=HTTP2Machine},
-			case reset_stream(State1, StreamID, {stream_error, enhance_your_calm,
-					"The number of informational responses exceeds the configured limit."}) of
-				{state, State} ->
-					EvHandlerState1 = EvHandler:cancel(#{
-						stream_ref => stream_ref(State, StreamRef),
-						reply_to => ReplyTo,
-						endpoint => local,
-						reason => enhance_your_calm,
-						protocol => http2
-					}, EvHandlerState0),
-					{{state, State}, CookieStore0, EvHandlerState1};
-				Error={error, _} ->
-					{Error, CookieStore0, EvHandlerState0}
-			end
+			{StateOrError, EvHandlerState} = reset_stream(State1, StreamID,
+				{stream_error, enhance_your_calm,
+					"The number of informational responses exceeds the configured limit."},
+				EvHandler, EvHandlerState0),
+			{StateOrError, CookieStore0, EvHandlerState}
 	end.
 
 headers_frame_inform1(State0=#http2_state{opts=Opts},
@@ -878,15 +859,16 @@ trailers_frame(State, StreamID, Trailers, EvHandler, EvHandlerState0) ->
 rst_stream_frame(State0, StreamID, Reason, EvHandler, EvHandlerState0) ->
 	case take_stream(State0, StreamID) of
 		{#stream{ref=StreamRef, reply_to=ReplyTo}, State} ->
-			gun:reply(ReplyTo, {gun_error, self(), stream_ref(State0, StreamRef),
-				{stream_error, Reason, 'Stream reset by server.'}}),
+			RealStreamRef = stream_ref(State, StreamRef),
 			EvHandlerState = EvHandler:cancel(#{
-				stream_ref => stream_ref(State, StreamRef),
+				stream_ref => RealStreamRef,
 				reply_to => ReplyTo,
 				endpoint => remote,
 				reason => Reason,
 				protocol => http2
 			}, EvHandlerState0),
+			gun:reply(ReplyTo, {gun_error, self(), RealStreamRef,
+				{stream_error, Reason, 'Stream reset by server.'}}),
 			{{state, State}, EvHandlerState};
 		error ->
 			{{state, State0}, EvHandlerState0}
@@ -975,19 +957,8 @@ push_promise_frame1(State=#http2_state{opts=Opts, http2_machine=HTTP2Machine0},
 				"The number of pushed streams exceeds the configured limit."},
 			case reset_stream(State1, PromisedStreamID, StreamError) of
 				{state, State2} ->
-					case reset_stream(State2, StreamID, StreamError) of
-						{state, State3} ->
-							EvHandlerState = EvHandler:cancel(#{
-								stream_ref => stream_ref(State3, StreamRef),
-								reply_to => ReplyTo,
-								endpoint => local,
-								reason => enhance_your_calm,
-								protocol => http2
-							}, EvHandlerState1),
-							{{state, State3}, EvHandlerState};
-						Error={error, _} ->
-							{Error, EvHandlerState1}
-					end;
+					reset_stream(State2, StreamID, StreamError,
+						EvHandler, EvHandlerState1);
 				Error={error, _} ->
 					{Error, EvHandlerState1}
 			end
@@ -1525,6 +1496,35 @@ reset_stream(State0=#http2_state{socket=Socket, transport=Transport},
 			end;
 		Error={error, _} ->
 			Error
+	end.
+
+reset_stream(State, StreamID, StreamError, EvHandler, EvHandlerState) ->
+	reset_stream(State, StreamID, StreamError, StreamError,
+		EvHandler, EvHandlerState).
+
+reset_stream(State0=#http2_state{socket=Socket, transport=Transport},
+		StreamID, {stream_error, Reason, _}, OwnerError,
+		EvHandler, EvHandlerState0) ->
+	case Transport:send(Socket, cow_http2:rst_stream(StreamID, Reason)) of
+		ok ->
+			case take_stream(State0, StreamID) of
+				{#stream{ref=StreamRef, reply_to=ReplyTo}, State} ->
+					RealStreamRef = stream_ref(State, StreamRef),
+					EvHandlerState = EvHandler:cancel(#{
+						stream_ref => RealStreamRef,
+						reply_to => ReplyTo,
+						endpoint => local,
+						reason => Reason,
+						protocol => http2
+					}, EvHandlerState0),
+					gun:reply(ReplyTo, {gun_error, self(), RealStreamRef,
+						OwnerError}),
+					{{state, State}, EvHandlerState};
+				error ->
+					{{state, State0}, EvHandlerState0}
+			end;
+		Error={error, _} ->
+			{Error, EvHandlerState0}
 	end.
 
 connect(State, StreamRef, ReplyTo, Destination, TunnelInfo, Headers,
