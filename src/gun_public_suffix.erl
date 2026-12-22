@@ -18,7 +18,7 @@
 
 -spec match(binary()) -> boolean().
 match(Domain) ->
-	Subdomains = string:split(Domain, <<".">>, all),
+	Subdomains = binary:split(Domain, <<".">>, [global]),
 	m(Subdomains).
 
 m(S = [<<"ac">>]) -> e(S);

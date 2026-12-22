@@ -296,10 +296,13 @@ set_cookie(Store, URI, Attrs, Cookie0) ->
 	end.
 
 default_path(#{path := Path}) ->
-	case string:split(Path, <<"/">>, trailing) of
-		[_] -> <<"/">>;
-		[<<>>, _] -> <<"/">>;
-		[DefaultPath, _] -> DefaultPath
+	case binary:matches(Path, <<"/">>) of
+		[] -> <<"/">>;
+		Matches ->
+			case lists:last(Matches) of
+				{0, _} -> <<"/">>;
+				{Pos, _} -> binary:part(Path, 0, Pos)
+			end
 	end;
 default_path(_) ->
 	<<"/">>.
