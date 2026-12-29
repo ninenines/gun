@@ -158,7 +158,7 @@ open_unidi_stream(Conn, InitialData) ->
 send(Conn, StreamID, Data) ->
 	corral_quicer:send(Conn, StreamID, Data).
 
--spec send(conn(), cow_http3:stream_id(), iodata(), cow_http:fin())
+-spec send(conn(), cow_http3:stream_id(), cow_http:fin(), iodata())
 	-> ok | {error, any()}.
 
 send(Conn, StreamID, IsFin, Data) ->
