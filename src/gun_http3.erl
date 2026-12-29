@@ -617,33 +617,33 @@ send_instructions(State=#http3_state{conn=Conn, transport=Transport,
 	ok = Transport:send(Conn, EncoderID, EncData),
 	State.
 
-data(State=#http3_state{conn=Conn, transport=Transport}, StreamRef, _ReplyTo, IsFin, Data,
-		_EvHandler, EvHandlerState) when is_reference(StreamRef) ->
+data(State=#http3_state{conn=Conn, transport=Transport,
+		http3_machine=HTTP3Machine0}, StreamRef, ReplyTo, IsFin, Data,
+		EvHandler, EvHandlerState) when is_reference(StreamRef) ->
 	case stream_get_by_ref(State, StreamRef) of
-		#stream{id=StreamID} -> %, tunnel=Tunnel} ->
-			ok = Transport:send(Conn, StreamID, IsFin, cow_http3:data(Data)),
-			{[], EvHandlerState} %% @todo Probably wrong, need to update/keep states?
-%% @todo
-%			case cow_http2_machine:get_stream_local_state(StreamID, HTTP2Machine) of
-%				{ok, fin, _} ->
-%					error_stream_closed(State, StreamRef, ReplyTo),
-%					{[], EvHandlerState};
-%				{ok, _, fin} ->
-%					error_stream_closed(State, StreamRef, ReplyTo),
-%					{[], EvHandlerState};
-%				{ok, _, _} when Tunnel =:= undefined ->
-%					maybe_send_data(State,
-%						StreamID, IsFin, Data, EvHandler, EvHandlerState);
-%				{ok, _, _} ->
-%					#tunnel{protocol=Proto, protocol_state=ProtoState0} = Tunnel,
-%					{Commands, EvHandlerState1} = Proto:data(ProtoState0, StreamRef,
-%						ReplyTo, IsFin, Data, EvHandler, EvHandlerState),
-%					tunnel_commands(Commands, Stream, State, EvHandler, EvHandlerState1)
-%			end%;
-%% @todo
-%		error ->
-%			error_stream_not_found(State, StreamRef, ReplyTo),
-%			{[], EvHandlerState}
+		#stream{id=StreamID} ->
+			case cow_http3_machine:get_bidi_stream_local_state(StreamID, HTTP3Machine0) of
+				{ok, fin} ->
+					error_stream_closed(StreamRef, ReplyTo),
+					{[], EvHandlerState};
+				{error, not_found} ->
+					error_stream_closed(StreamRef, ReplyTo),
+					{[], EvHandlerState};
+				{ok, _} when IsFin =:= nofin ->
+					ok = Transport:send(Conn, StreamID, nofin, cow_http3:data(Data)),
+					{[], EvHandlerState};
+				{ok, _} ->
+					ok = Transport:send(Conn, StreamID, fin, cow_http3:data(Data)),
+					{_, HTTP3Machine} = cow_http3_machine:fin_local(StreamID, HTTP3Machine0),
+					RequestEndEvent = #{
+						stream_ref => StreamRef,
+						reply_to => ReplyTo
+					},
+					{{state, State#http3_state{http3_machine=HTTP3Machine}},
+						EvHandler:request_end(RequestEndEvent, EvHandlerState)}
+			end
+		%% @todo Reject data for an unknown stream.
+		%% @todo Tunnels.
 	end.
 
 -spec connect(_, _, _, _, _, _, _, _, _, _) -> no_return().
@@ -686,6 +686,11 @@ ws_upgrade(_State, StreamRef, _ReplyTo,
 
 ws_send(_Frames, _State, _RealStreamRef, _ReplyTo, _EvHandler, _EvHandlerState0) ->
 	error(todo).
+
+error_stream_closed(StreamRef, ReplyTo) ->
+	gun:reply(ReplyTo, {gun_error, self(), StreamRef, {badstate,
+		"The stream has already been closed."}}),
+	ok.
 
 %% Streams.
 

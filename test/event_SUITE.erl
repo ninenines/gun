@@ -26,7 +26,7 @@ all() ->
 	[
 		{group, http},
 		{group, http2}
-	].
+	] ++ http3_all().
 
 groups() ->
 	Tests = ct_helper:all(?MODULE),
@@ -34,10 +34,26 @@ groups() ->
 	HTTP1Tests = [T || T <- Tests, lists:sublist(atom_to_list(T), 6) =:= "http1_"],
 	%% Push is not possible over HTTP/1.1.
 	PushTests = [T || T <- Tests, lists:sublist(atom_to_list(T), 5) =:= "push_"],
+	%% HTTP/3 tests start their own QUIC listener.
+	HTTP3Tests = [T || T <- Tests, lists:sublist(atom_to_list(T), 6) =:= "http3_"],
 	[
-		{http, [parallel], Tests -- [cancel_remote, cancel_remote_connect|PushTests]},
-		{http2, [parallel], Tests -- HTTP1Tests}
-	].
+		{http, [parallel], Tests -- [cancel_remote, cancel_remote_connect|PushTests] -- HTTP3Tests},
+		{http2, [parallel], Tests -- HTTP1Tests -- HTTP3Tests}
+	] ++ do_http3_groups(HTTP3Tests).
+
+-ifdef(CORRAL).
+http3_all() ->
+	[{group, http3}].
+
+do_http3_groups(Tests) ->
+	[{http3, [], Tests}].
+-else.
+http3_all() ->
+	[].
+
+do_http3_groups(_) ->
+	[].
+-endif.
 
 init_per_suite(Config) ->
 	Routes = [
@@ -53,7 +69,7 @@ init_per_suite(Config) ->
 		enable_connect_protocol => true,
 		env => #{dispatch => cowboy_router:compile([{'_', Routes}])}
 	},
-	{ok, _} = cowboy:start_clear({?MODULE, tcp}, [], ProtoOpts),
+	{ok, _} = cowboy:start_clear({?MODULE, tcp}, [{port, 0}], ProtoOpts),
 	TCPOriginPort = ranch:get_port({?MODULE, tcp}),
 	{ok, _} = cowboy:start_tls({?MODULE, tls},
 		[{fail_if_no_peer_cert, false}|ct_helper:get_certs_from_ets()],
@@ -2016,6 +2032,71 @@ terminate(Config) ->
 		reason := shutdown
 	} = do_receive_event(?FUNCTION_NAME),
 	ok.
+
+-ifdef(CORRAL).
+
+http3_data_fin(_Config) ->
+	doc("The last chunk of a streamed HTTP/3 body ends the local side."),
+	CertDir = filename:join(code:lib_dir(cowboy), "test/rfc9114_SUITE_data"),
+	Dispatch = cowboy_router:compile([{'_', [{"/", read_body_h, []}]}]),
+	Ref = ?FUNCTION_NAME,
+	{ok, _} = cowboy:start_quic(Ref, #{
+		port => 0,
+		certfile => filename:join(CertDir, "server.pem"),
+		keyfile => filename:join(CertDir, "server.key")
+	}, #{env => #{dispatch => Dispatch}}),
+	Port = corral:get_port(Ref),
+	{ok, Pid} = gun:open("localhost", Port, #{
+		event_handler => {?MODULE, self()},
+		protocols => [http3],
+		retry => 0,
+		transport => quic
+	}),
+	{ok, http3} = gun:await_up(Pid),
+	%% The server reads the body before it responds, so the FIN is
+	%% recorded while the remote side is still idle.
+	1 = erlang:trace(Pid, true, [call]),
+	1 = erlang:trace_pattern({cow_http3_machine, fin_local, 2}, true, [local]),
+	StreamRef = gun:put(Pid, "/", [
+		{<<"content-type">>, <<"text/plain">>}
+	]),
+	gun:data(Pid, StreamRef, nofin, <<"Hello ">>),
+	gun:data(Pid, StreamRef, fin, <<"world!">>),
+	receive
+		{trace, Pid, call, {cow_http3_machine, fin_local, _}} ->
+			ok
+	after 5000 ->
+		error(timeout)
+	end,
+	ReplyTo = self(),
+	#{
+		stream_ref := StreamRef,
+		reply_to := ReplyTo
+	} = do_receive_event(request_end),
+	%% The local side is already finished.
+	gun:data(Pid, StreamRef, fin, <<"more">>),
+	receive
+		{gun_error, Pid, StreamRef, {badstate, _}} ->
+			ok
+	after 5000 ->
+		error(timeout)
+	end,
+	receive
+		{trace, Pid, call, {cow_http3_machine, fin_local, _}} ->
+			error(extra_fin_local)
+	after 200 ->
+		ok
+	end,
+	true = is_process_alive(Pid),
+	FollowupRef = gun:get(Pid, "/"),
+	{response, nofin, 200, _} = gun:await(Pid, FollowupRef),
+	{ok, <<"ok">>} = gun:await_body(Pid, FollowupRef),
+	erlang:trace(Pid, false, [call]),
+	erlang:trace_pattern({cow_http3_machine, fin_local, 2}, false, [local]),
+	gun:close(Pid),
+	corral:stop_listener(Ref).
+
+-endif.
 
 %% Internal.
 
