@@ -59,11 +59,11 @@ send(_, _, _) -> no_quic().
 -spec send(_, _, _, _) -> no_return().
 send(_, _, _, _) -> no_quic().
 
--spec shutdown_stream(_, _, _, _) -> no_return().
-shutdown_stream(_, _, _, _) -> no_quic().
+-spec stop_sending(_, _, _) -> no_return().
+stop_sending(_, _, _) -> no_quic().
 
--spec handle(_) -> no_return().
-handle(_) -> no_quic().
+-spec make_event(_) -> no_return().
+make_event(_) -> no_quic().
 
 -spec no_quic() -> no_return().
 no_quic() ->
