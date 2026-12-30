@@ -6,8 +6,14 @@
 
 init(Req0, State) ->
 	SetCookieList = set_cookie_list(Req0),
-	Req = cowboy_req:set_resp_header(<<"set-cookie">>, SetCookieList, Req0),
+	Req = set_raw_cookies(SetCookieList, Req0),
 	{ok, cowboy_req:reply(204, Req), State}.
+
+%% cowboy_req:set_resp_header/3 rejects set-cookie. The lines stay
+%% in order, including two cookies with the same name.
+set_raw_cookies(Cookies, Req) ->
+	Headers = maps:get(resp_headers, Req, #{}),
+	Req#{resp_headers => Headers#{<<"set-cookie">> => Cookies}}.
 
 -define(HOST, "web-platform.test").
 

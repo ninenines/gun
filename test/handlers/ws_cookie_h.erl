@@ -7,8 +7,11 @@
 -export([websocket_info/2]).
 
 init(Req0, _) ->
-	Req = cowboy_req:set_resp_header(<<"set-cookie">>,
-		[<<"ws_cookie=1; Secure; path=/">>], Req0),
+	%% set_resp_header/3 rejects set-cookie. The upgrade response
+	%% still sends resp_headers.
+	Headers = maps:get(resp_headers, Req0, #{}),
+	Req = Req0#{resp_headers => Headers#{<<"set-cookie">> =>
+		[<<"ws_cookie=1; Secure; path=/">>]}},
 	{cowboy_websocket, Req, undefined, #{
 		compress => true
 	}}.

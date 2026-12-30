@@ -44,8 +44,13 @@ init_per_group(Ref, Config0) when Ref =:= http; Ref =:= h2c ->
 		http -> http;
 		h2c -> http2
 	end,
+	%% Gun must see the raw Set-Cookie lines, including values
+	%% Cowboy would otherwise refuse to send. The largest
+	%% attribute cookie is longer than the default request-line limit.
 	Config = gun_test:init_cowboy_tcp(Ref, #{
-		env => #{dispatch => cowboy_router:compile(init_routes())}
+		env => #{dispatch => cowboy_router:compile(init_routes())},
+		invalid_response_headers => ignore,
+		max_request_line_length => 16384
 	}, Config0),
 	[{transport, tcp}, {protocol, Protocol}|Config];
 init_per_group(Ref, Config0) when Ref =:= https; Ref =:= h2 ->
@@ -53,8 +58,13 @@ init_per_group(Ref, Config0) when Ref =:= https; Ref =:= h2 ->
 		https -> http;
 		h2 -> http2
 	end,
+	%% Gun must see the raw Set-Cookie lines, including values
+	%% Cowboy would otherwise refuse to send. The largest
+	%% attribute cookie is longer than the default request-line limit.
 	Config = gun_test:init_cowboy_tls(Ref, #{
-		env => #{dispatch => cowboy_router:compile(init_routes())}
+		env => #{dispatch => cowboy_router:compile(init_routes())},
+		invalid_response_headers => ignore,
+		max_request_line_length => 16384
 	}, Config0),
 	[{transport, tls}, {protocol, Protocol}|Config].
 
