@@ -37,8 +37,9 @@ groups() ->
 	%% HTTP/3 tests start their own QUIC listener.
 	HTTP3Tests = [T || T <- Tests, lists:sublist(atom_to_list(T), 6) =:= "http3_"],
 	[
-		{http, [parallel], Tests -- [cancel_remote, cancel_remote_connect|PushTests] -- HTTP3Tests},
-		{http2, [parallel], Tests -- HTTP1Tests -- HTTP3Tests}
+		{http, [parallel], (Tests -- [cancel_remote, cancel_remote_connect|PushTests])
+			-- HTTP3Tests},
+		{http2, [parallel], (Tests -- HTTP1Tests) -- HTTP3Tests}
 	] ++ do_http3_groups(HTTP3Tests).
 
 -ifdef(CORRAL).
