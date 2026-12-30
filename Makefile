@@ -17,7 +17,7 @@ LOCAL_DEPS = public_key ssl
 DEPS = cowlib
 dep_cowlib = git https://github.com/ninenines/cowlib master
 
-ifdef CORRAL_DEPS
+ifneq ($(strip $(CORRAL_DEPS)),)
 DEPS += corral
 dep_corral = git https://github.com/ninenines/corral master
 endif
@@ -67,7 +67,7 @@ endif
 
 TEST_ERLC_OPTS += +'{parse_transform, eunit_autoexport}'
 
-ifdef CORRAL_DEPS
+ifneq ($(strip $(CORRAL_DEPS)),)
 ERLC_OPTS += -D CORRAL=1
 TEST_ERLC_OPTS += -D CORRAL=1
 endif
