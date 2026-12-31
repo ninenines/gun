@@ -2036,11 +2036,22 @@ terminate(Config) ->
 
 -ifdef(CORRAL).
 
-http3_data_fin(_Config) ->
+http3_data_fin(Config) ->
+	%% gun_quic calls corral_quicer. That module has no connect/3
+	%% when CORRAL_DEPS does not include quicer.
+	code:ensure_loaded(corral_quicer),
+	case erlang:function_exported(corral_quicer, connect, 3) of
+		true ->
+			do_http3_data_fin(Config);
+		false ->
+			{skip, "The quicer backend is not compiled."}
+	end.
+
+do_http3_data_fin(_Config) ->
 	doc("The last chunk of a streamed HTTP/3 body ends the local side."),
 	CertDir = filename:join(code:lib_dir(cowboy), "test/rfc9114_SUITE_data"),
 	Dispatch = cowboy_router:compile([{'_', [{"/", read_body_h, []}]}]),
-	Ref = ?FUNCTION_NAME,
+	Ref = http3_data_fin,
 	{ok, _} = cowboy:start_quic(Ref, #{
 		port => 0,
 		certfile => filename:join(CertDir, "server.pem"),
